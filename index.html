@@ -190,6 +190,7 @@ function Header({ user, profile, onChange, goHome }) {
 function Lobby({ user, openRoom }) {
   const [items, setItems] = useState(null);
   const [code, setCode] = useState('');
+  const [editing, setEditing] = useState(false);
   const { busy, error, run } = useAction();
   const [loadError, reload] = useLive([['room_members', `user_id=eq.${user.id}`], ['rooms']], async () => {
     const mine = must(await db.from('room_members').select('room_id,role,status').eq('user_id', user.id).order('joined_at', { ascending: false }));
@@ -220,6 +221,8 @@ function Lobby({ user, openRoom }) {
   return (
     <main className="space-y-4">
       <button className={btn + ' w-full text-lg'} disabled={busy} onClick={create}>Создать игру</button>
+      <button className={ghost + ' w-full'} onClick={() => setEditing(true)}>Мои доски</button>
+      {editing && <Editor user={user} onClose={() => setEditing(false)} />}
       <Err text={error || loadError} />
       <section className={panel}>
         <h2>Приглашения</h2>
@@ -236,6 +239,211 @@ function Lobby({ user, openRoom }) {
       </form>
     </main>
   );
+}
+
+const emptyRound = () => ({ themes: ['Тема 1','Тема 2','Тема 3','Тема 4','Тема 5'], prices: [100,200,300,400,500],
+  cells: Array.from({ length: 5 }, () => Array.from({ length: 5 }, () => ({}))) });
+const newBoard = () => ({ title: 'Новая доска', data: { rounds: [emptyRound(), emptyRound(), emptyRound()] } });
+// только то, что можно видеть игрокам: без вопросов и ответов
+const publicBoard = b => b.data.rounds.map(r => ({ themes: r.themes, prices: r.prices }));
+const Media = ({ c, auto }) => <div className="space-y-2">
+  {c.img && <img src={c.img} alt="Картинка к вопросу" className="max-h-[40vh] mx-auto rounded-lg" onError={e => e.target.replaceWith('Картинка не загрузилась')} />}
+  {c.audio && <audio src={c.audio} controls autoPlay={auto} className="w-full" />}
+</div>;
+const Modal = ({ children, onClose }) => <div className="fixed inset-0 z-20 bg-black/80 overflow-auto p-3 pb-56">
+  <div className={panel + ' max-w-3xl mx-auto relative pt-12'}>
+    <button className={ghost + ' absolute right-2 top-2'} onClick={onClose} aria-label="Закрыть">✕</button>{children}
+  </div></div>;
+
+function useBoards(user) {
+  const [list, setList] = useState([]);
+  const load = async () => setList(must(await db.from('boards').select('*').eq('owner_id', user.id)));
+  useEffect(() => { load().catch(() => {}); }, []);
+  return [list, load];
+}
+
+function Editor({ user, start, onClose, onSaved }) {
+  const [list, reload] = useBoards(user);
+  const [b, setB] = useState(start || newBoard);
+  const [r, setR] = useState(0);
+  const [cell, setCell] = useState(null);
+  const [saved, setSaved] = useState(false);
+  const { busy, error, run } = useAction();
+  const edit = fn => { setSaved(false); setB(old => { const n = JSON.parse(JSON.stringify(old)); fn(n.data.rounds[r], n); return n; }); };
+  const resize = (dt, dc) => edit(x => {
+    const t = x.themes.length + dt, c = x.prices.length + dc;
+    if (t < 1 || c < 1 || t > 10 || c > 10) return;
+    x.themes = Array.from({ length: t }, (_, i) => x.themes[i] ?? `Тема ${i + 1}`);
+    x.prices = Array.from({ length: c }, (_, i) => x.prices[i] ?? (i + 1) * 100);
+    x.cells = x.themes.map((_, i) => x.prices.map((_, j) => x.cells[i]?.[j] || {}));
+    setCell(null);
+  });
+  const upload = (field, type, e) => {
+    const file = e.target.files[0]; if (!file) return;
+    const [i, j] = cell;
+    run(async () => {
+      if (!file.type.startsWith(type + '/') || file.size > 10 * 1048576) throw new Error('Нужен файл нужного типа до 10 МБ');
+      const path = `${user.id}/${crypto.randomUUID()}.${file.name.split('.').pop().replace(/\W/g, '')}`;
+      must(await db.storage.from('media').upload(path, file, { contentType: file.type }));
+      edit(x => { x.cells[i][j][field] = db.storage.from('media').getPublicUrl(path).data.publicUrl; });
+    });
+  };
+  const save = () => run(async () => {
+    const row = { owner_id: user.id, title: b.title.trim() || 'Без названия', data: b.data };
+    const q = b.id ? db.from('boards').update(row).eq('id', b.id) : db.from('boards').insert(row);
+    const res = must(await q.select().single());
+    setB(res); setSaved(true); reload(); onSaved && await onSaved(res);
+  });
+  const x = b.data.rounds[r], c = cell && x.cells[cell[0]][cell[1]];
+  return <Modal onClose={() => (saved || confirm('Закрыть? Несохранённые изменения пропадут.')) && onClose()}>
+    <select className={input} value={b.id || ''} onChange={e => { setB(list.find(i => i.id === e.target.value) || newBoard()); setCell(null); }}>
+      <option value="">+ Новая доска</option>{list.map(i => <option key={i.id} value={i.id}>{i.title}</option>)}
+    </select>
+    <input className={input} value={b.title} aria-label="Название доски" onChange={e => edit((_, n) => n.title = e.target.value)} />
+    <div className="flex flex-wrap gap-2">
+      {[0,1,2].map(i => <button key={i} className={i === r ? btn : ghost} onClick={() => { setR(i); setCell(null); }}>Раунд {i + 1}</button>)}
+      {[['+ тема',1,0],['− тема',-1,0],['+ вопрос',0,1],['− вопрос',0,-1]].map(([l,t,k]) => <button key={l} className={ghost} onClick={() => resize(t,k)}>{l}</button>)}
+    </div>
+    <div className="overflow-x-auto"><table className="border-separate"><tbody>
+      <tr><th>Тема</th>{x.prices.map((p, j) => <th key={j}><input type="number" aria-label="Стоимость" className={input + ' !w-24'} value={p} onChange={e => edit(y => y.prices[j] = Number(e.target.value))} /></th>)}</tr>
+      {x.themes.map((t, i) => <tr key={i}><td><input aria-label="Тема" className={input + ' !w-36'} value={t} onChange={e => edit(y => y.themes[i] = e.target.value)} /></td>
+        {x.prices.map((_, j) => <td key={j}><button className={(cell?.[0] === i && cell?.[1] === j ? btn : ghost) + ' w-full'} onClick={() => setCell([i, j])}>{x.cells[i][j].q || x.cells[i][j].img || x.cells[i][j].audio ? '✓' : '✎'}</button></td>)}</tr>)}
+    </tbody></table></div>
+    {c && <div className="space-y-2">
+      <h2>{x.themes[cell[0]]}, {x.prices[cell[1]]}</h2>
+      {[['q','Вопрос'],['a','Ответ']].map(([k, l]) => <textarea key={k} className={input} placeholder={l} aria-label={l} value={c[k] || ''} onChange={e => edit(y => y.cells[cell[0]][cell[1]][k] = e.target.value)} />)}
+      {[['img','image','Картинка'],['audio','audio','Аудио']].map(([k, t, l]) => <div key={k + cell}>
+        <label>{l}: <input type="file" accept={t + '/*'} disabled={busy} onChange={e => upload(k, t, e)} /></label>
+        {c[k] && <button className={ghost} onClick={() => edit(y => delete y.cells[cell[0]][cell[1]][k])}>Убрать {l.toLowerCase()}</button>}
+      </div>)}
+      <Media c={c} />
+    </div>}
+    <Err text={error} />
+    <button className={btn} disabled={busy} onClick={save}>{busy ? 'Подождите…' : saved ? 'Сохранено ✓' : 'Сохранить доску'}</button>
+  </Modal>;
+}
+
+function Game({ user, id, room, members, isHost }) {
+  const [s, setS] = useState(room.state || {});
+  const ref = React.useRef(s), queue = React.useRef(Promise.resolve()), pending = React.useRef(0);
+  useEffect(() => { if (!pending.current) { ref.current = room.state || {}; setS(ref.current); } }, [room]);
+  const [boards, reloadBoards] = useBoards(user);
+  const [editing, setEditing] = useState(false);
+  const [pick, setPick] = useState(null);
+  const [closed, setClosed] = useState(null);
+  const [text, setText] = useState('');
+  const { busy, error, run, setError } = useAction();
+  // пишет только ведущий; записи идут строго по очереди
+  const patch = (fn, extra) => {
+    const n = JSON.parse(JSON.stringify(ref.current)); fn(n); ref.current = n; setS(n); pending.current++;
+    queue.current = queue.current.then(async () => {
+      must(await db.from('rooms').update({ state: n, current_round: (n.round || 0) + 1, status: 'playing', ...extra }).eq('id', id).select().single());
+    }).catch(e => setError('Не сохранилось: ' + e.message)).finally(() => pending.current--);
+    return queue.current;
+  };
+  const q = s.q, k = q ? `${q.id}:${q.attempt}` : null;
+  const [ev, setEv] = useState({ rows: [] });
+  const [evError, reloadEv] = useLive([['room_events', `room_id=eq.${id}`]], async () => {
+    if (!k) return;
+    const rows = must(await db.from('room_events').select('*').eq('room_id', id).eq('payload->>k', k).order('created_at').order('id'));
+    setEv({ k, rows });
+  }, 'ev' + id + k);
+  const rows = ev.k === k ? ev.rows : [];
+  const players = members.filter(m => m.role === 'player' && m.status === 'accepted');
+  const first = rows.find(e => e.type === 'buzz' && !q?.banned.includes(e.user_id));
+  const winner = first && members.find(m => m.user_id === first.user_id);
+  const answer = first && rows.find(e => e.type === 'answer' && e.user_id === first.user_id)?.payload.text;
+  const mine = first?.user_id === user.id;
+  const send = (type, extra) => run(async () => {
+    must(await db.from('room_events').insert({ room_id: id, user_id: user.id, type, payload: { k, ...extra } }));
+    setText(''); await reloadEv();
+  });
+  const active = boards.find(b => b.id === s.boardId);
+  const apply = b => patch(n => { n.boardId = b.id; n.board = publicBoard(b); n.q = null; n.last = null; }, { board_id: b.id });
+  const r = s.round || 0, round = s.board?.[r];
+  const usedKey = (i, j) => `${s.boardId}:${r}-${i}-${j}`;
+  const full = pick && active?.data.rounds[r].cells[pick.i]?.[pick.j];
+  const score = (uid, d) => patch(n => { n.scores = n.scores || {}; n.scores[uid] = (n.scores[uid] || 0) + d; });
+  const judge = ok => {
+    const uid = first.user_id;
+    patch(n => {
+      if (!n.q || `${n.q.id}:${n.q.attempt}` !== k) return;
+      n.scores = n.scores || {}; n.scores[uid] = (n.scores[uid] || 0) + (ok ? 100 : -100);
+      n.last = { name: winner?.p?.nickname, text: answer || '(без текста)', ok };
+      if (ok) n.q = null; else { n.q.banned.push(uid); n.q.attempt++; }
+    });
+  };
+  const shown = answer ? { name: winner?.p?.nickname, text: answer } : s.last;
+
+  return <div className="space-y-3">
+    {isHost && <div className={panel}>
+      <div className="flex flex-wrap gap-2">
+        <select className={input + ' sm:!w-64'} value={s.boardId || ''} disabled={!!q} onChange={e => { const b = boards.find(i => i.id === e.target.value); b && apply(b); }}>
+          <option value="">Выберите доску</option>{boards.map(b => <option key={b.id} value={b.id}>{b.title}</option>)}
+        </select>
+        <button className={ghost} disabled={!!q} onClick={() => setEditing('new')}>Новая доска</button>
+        {active && <button className={ghost} disabled={!!q} onClick={() => setEditing('edit')}>Редактировать</button>}
+        {[0,1,2].map(i => <button key={i} className={i === r ? btn : ghost} disabled={!!q} onClick={() => patch(n => { n.round = i; n.last = null; })}>Раунд {i + 1}</button>)}
+      </div>
+    </div>}
+    <Err text={error || evError} />
+    {shown && <div className={panel + ' mr-auto max-w-sm break-words'}><b>{shown.name}</b>: {shown.text} {shown.ok === true ? '✅' : shown.ok === false ? '❌' : ''}</div>}
+    {q && <div className={panel}>
+      <b>{q.theme}, {q.price}</b><p className="whitespace-pre-wrap">{q.text}</p>
+      {isHost ? <>
+        <Media c={q} />
+        <p className="text-[#5fe0b0]">Ответ: {active?.data.rounds[q.r].cells[q.i][q.j].a || '—'}</p>
+        <p>{winner ? `Отвечает ${winner.p?.nickname}` : 'Ждём нажатия…'}</p>
+        <div className="flex flex-wrap gap-2">
+          <button className={btn} disabled={!first} onClick={() => judge(true)}>Игрок ответил правильно</button>
+          <button className={ghost} disabled={!first} onClick={() => judge(false)}>Игрок ответил неправильно</button>
+          <button className={ghost} onClick={() => patch(n => n.q = null)}>Закрыть вопрос</button>
+        </div>
+      </> : <button className={ghost} onClick={() => setClosed(null)}>Показать вопрос</button>}
+    </div>}
+    {round ? <div className="overflow-x-auto"><div className="grid gap-1 min-w-max sm:min-w-0">
+      {round.themes.map((t, i) => <div key={i} className="grid gap-1" style={{ gridTemplateColumns: `minmax(7rem,2fr) repeat(${round.prices.length}, minmax(3.5rem,1fr))` }}>
+        <div className="bg-[#1d3cb0] text-white font-bold p-2 grid place-items-center text-center text-sm break-words">{t}</div>
+        {round.prices.map((p, j) => <button key={j} disabled={!isHost || !!q} onClick={() => setPick({ i, j, show: false })}
+          className="bg-[#1d3cb0] min-h-[3.5rem] text-xl sm:text-3xl font-bold text-[#ffd83d] [text-shadow:2px_2px_0_#000]">{s.used?.[usedKey(i, j)] ? '' : p}</button>)}
+      </div>)}
+    </div></div> : <p className={panel}>Ведущий ещё не выбрал доску.</p>}
+    <div className="flex flex-wrap gap-2">
+      {players.map(m => <div key={m.user_id} className={`rounded-xl bg-[#14245c] p-2 text-center ${first?.user_id === m.user_id ? 'ring-4 ring-[#ffd83d] shadow-[0_0_24px_#ffd83d]' : ''}`}>
+        <div className="flex justify-center"><Avatar p={m.p} size={48} /></div>
+        <div className="text-sm max-w-[8rem] truncate">{m.p?.nickname}</div>
+        <b className="text-[#ffd83d] text-xl">{s.scores?.[m.user_id] || 0}</b>
+        {isHost && <div className="flex gap-1">{[100,-100].map(d => <button key={d} className={ghost} onClick={() => score(m.user_id, d)}>{d > 0 ? '+100' : '−100'}</button>)}</div>}
+      </div>)}
+    </div>
+    {pick && full && <Modal onClose={() => setPick(null)}>
+      <h2>{round.themes[pick.i]}, {round.prices[pick.j]}</h2>
+      <p className="whitespace-pre-wrap">{full.q || 'Текст вопроса не заполнен'}</p>
+      {pick.show && <><p className="text-[#5fe0b0]">Ответ: {full.a || 'не заполнен'}</p><Media c={full} /></>}
+      <div className="flex flex-wrap gap-2">
+        <button className={ghost} onClick={() => setPick({ ...pick, show: true })}>Просмотреть ответ</button>
+        <button className={btn} onClick={() => { patch(n => {
+          n.used = { ...n.used, [usedKey(pick.i, pick.j)]: true }; n.last = null;
+          n.q = { id: crypto.randomUUID(), attempt: 0, banned: [], r, i: pick.i, j: pick.j, theme: round.themes[pick.i], price: round.prices[pick.j], text: full.q || '', img: full.img || null, audio: full.audio || null };
+        }); setPick(null); }}>Выбрать вопрос</button>
+      </div>
+    </Modal>}
+    {q && !isHost && closed !== q.id && <Modal onClose={() => setClosed(q.id)}>
+      <h2>{q.theme}, {q.price}</h2><p className="text-2xl sm:text-4xl text-center whitespace-pre-wrap">{q.text}</p><Media c={q} auto />
+      {winner && <div className="flex justify-center items-center gap-3"><span className="rounded-full ring-4 ring-[#ffd83d]"><Avatar p={winner.p} /></span>Отвечает {winner.p?.nickname}</div>}
+    </Modal>}
+    {q && !isHost && <div className="fixed right-3 bottom-3 z-30 flex flex-col items-end gap-2 max-w-[calc(100%-1.5rem)]">
+      {mine && !answer && <form className={panel + ' w-72 border border-[#ffd83d]'} onSubmit={e => { e.preventDefault(); text.trim() && send('answer', { text: text.trim() }); }}>
+        <input autoFocus className={input} value={text} maxLength={300} onChange={e => setText(e.target.value)} placeholder="Ваш ответ" />
+        <button className={btn} disabled={busy}>Отправить</button>
+      </form>}
+      <Err text={error} />
+      <button className="w-28 h-28 rounded-full bg-red-600 border-8 border-red-800 font-bold text-xl shadow-xl active:scale-95 disabled:opacity-40"
+        disabled={busy || !!first || q.banned.includes(user.id) || ev.k !== k} onClick={() => send('buzz')}>ЖМИ!</button>
+    </div>}
+    {editing && <Editor user={user} start={editing === 'edit' ? active : null} onClose={() => { setEditing(false); reloadBoards(); }}
+      onSaved={async b => { await reloadBoards(); await apply(b); }} />}
+  </div>;
 }
 
 function Room({ user, id, goHome }) {
@@ -278,7 +486,7 @@ function Room({ user, id, goHome }) {
     <main className="space-y-4">
       {back}
       <section className={panel + ' text-center'}>
-        <h2 className="text-lg">Игра скоро начнётся</h2>
+        <h2 className="text-lg">Комната</h2>
         {me.status === 'invited' && <button className={btn} disabled={busy} onClick={accept}>Принять приглашение</button>}
         <p className="text-sm break-all">Код комнаты: <b className="select-all">{id}</b></p>
         <p className="text-sm break-all opacity-70 select-all">{link}</p>
@@ -290,6 +498,7 @@ function Room({ user, id, goHome }) {
       </form>}
       <Err text={error || loadError} />
       {note && <p className="text-[#5fe0b0]">{note}</p>}
+      {me.status === 'accepted' && <Game user={user} id={id} room={data.room} members={data.members} isHost={isHost} />}
       <section className={panel}>
         <h2>Участники</h2>
         <ul className="space-y-3">{data.members.map(m =>
@@ -352,7 +561,7 @@ function App() {
     : <Lobby user={user} openRoom={openRoom} />;
 
   return (
-    <div className="max-w-xl mx-auto px-4 pb-10">
+    <div className="max-w-5xl mx-auto px-4 pb-48">
       <div className="garland" aria-hidden="true">{Array.from({ length: 13 }, (_, i) => <i key={i} />)}</div>
       {user && profile
         ? <Header user={user} profile={profile} onChange={loadProfile} goHome={() => openRoom(null)} />
