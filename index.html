@@ -250,6 +250,7 @@ const Media = ({ c, auto }) => <div className="space-y-2">
   {c.img && <img src={c.img} alt="Картинка к вопросу" className="max-h-[40vh] mx-auto rounded-lg" onError={e => e.target.replaceWith('Картинка не загрузилась')} />}
   {c.audio && <audio src={c.audio} controls autoPlay={auto} className="w-full" />}
 </div>;
+const answerMedia = c => ({ img: c.aimg, audio: c.aaudio });
 const Modal = ({ children, onClose }) => <div className="fixed inset-0 z-20 bg-black/80 overflow-auto p-3 pb-56">
   <div className={panel + ' max-w-3xl mx-auto relative pt-12'}>
     <button className={ghost + ' absolute right-2 top-2'} onClick={onClose} aria-label="Закрыть">✕</button>{children}
@@ -307,16 +308,21 @@ function Editor({ user, start, onClose, onSaved }) {
     <div className="overflow-x-auto"><table className="border-separate"><tbody>
       <tr><th>Тема</th>{x.prices.map((p, j) => <th key={j}><input type="number" aria-label="Стоимость" className={input + ' !w-24'} value={p} onChange={e => edit(y => y.prices[j] = Number(e.target.value))} /></th>)}</tr>
       {x.themes.map((t, i) => <tr key={i}><td><input aria-label="Тема" className={input + ' !w-36'} value={t} onChange={e => edit(y => y.themes[i] = e.target.value)} /></td>
-        {x.prices.map((_, j) => <td key={j}><button className={(cell?.[0] === i && cell?.[1] === j ? btn : ghost) + ' w-full'} onClick={() => setCell([i, j])}>{x.cells[i][j].q || x.cells[i][j].img || x.cells[i][j].audio ? '✓' : '✎'}</button></td>)}</tr>)}
+        {x.prices.map((_, j) => <td key={j}><button className={(cell?.[0] === i && cell?.[1] === j ? btn : ghost) + ' w-full'} onClick={() => setCell([i, j])}>{x.cells[i][j].q || x.cells[i][j].img || x.cells[i][j].audio || x.cells[i][j].a || x.cells[i][j].aimg || x.cells[i][j].aaudio ? '✓' : '✎'}</button></td>)}</tr>)}
     </tbody></table></div>
     {c && <div className="space-y-2">
       <h2>{x.themes[cell[0]]}, {x.prices[cell[1]]}</h2>
       {[['q','Вопрос'],['a','Ответ']].map(([k, l]) => <textarea key={k} className={input} placeholder={l} aria-label={l} value={c[k] || ''} onChange={e => edit(y => y.cells[cell[0]][cell[1]][k] = e.target.value)} />)}
-      {[['img','image','Картинка'],['audio','audio','Аудио']].map(([k, t, l]) => <div key={k + cell}>
-        <label>{l}: <input type="file" accept={t + '/*'} disabled={busy} onChange={e => upload(k, t, e)} /></label>
-        {c[k] && <button className={ghost} onClick={() => edit(y => delete y.cells[cell[0]][cell[1]][k])}>Убрать {l.toLowerCase()}</button>}
-      </div>)}
-      <Media c={c} />
+      {[['К вопросу (увидят все)', [['img','image','Картинка'],['audio','audio','Аудио']], c],
+        ['К ответу (до показа ответа видит только ведущий)', [['aimg','image','Картинка'],['aaudio','audio','Аудио']], answerMedia(c)]].map(([title, fields, preview]) =>
+        <div key={title + cell} className="rounded-xl border border-[#38508f] p-3 space-y-2">
+          <b>{title}</b>
+          {fields.map(([k, t, l]) => <div key={k}>
+            <label className="block">{l}: <input type="file" accept={t + '/*'} disabled={busy} onChange={e => upload(k, t, e)} className="block w-full" /></label>
+            {c[k] && <button className={ghost} onClick={() => edit(y => delete y.cells[cell[0]][cell[1]][k])}>Убрать {l === 'Картинка' ? 'картинку' : 'аудио'}</button>}
+          </div>)}
+          <Media c={preview} />
+        </div>)}
     </div>}
     <Err text={error} />
     <button className={btn} disabled={busy} onClick={save}>{busy ? 'Подождите…' : saved ? 'Сохранено ✓' : 'Сохранить доску'}</button>
@@ -359,7 +365,7 @@ function Game({ user, id, room, members, isHost }) {
     setText(''); await reloadEv();
   });
   const active = boards.find(b => b.id === s.boardId);
-  const apply = b => patch(n => { n.boardId = b.id; n.board = publicBoard(b); n.q = null; n.last = null; }, { board_id: b.id });
+  const apply = b => patch(n => { n.boardId = b.id; n.board = publicBoard(b); n.q = null; n.last = null; if (n.boardId !== s.boardId) { n.cell = null; n.reveal = null; } }, { board_id: b.id });
   const r = s.round || 0, round = s.board?.[r];
   const usedKey = (i, j) => `${s.boardId}:${r}-${i}-${j}`;
   const full = pick && active?.data.rounds[r].cells[pick.i]?.[pick.j];
@@ -373,6 +379,10 @@ function Game({ user, id, room, members, isHost }) {
       if (ok) n.q = null; else { n.q.banned.push(uid); n.q.attempt++; }
     });
   };
+  const reveal = () => {
+    const { r, i, j } = s.cell, c = active.data.rounds[r].cells[i]?.[j] || {};
+    patch(n => { n.q = null; n.reveal = { id: crypto.randomUUID(), text: c.a || '', img: c.aimg || null, audio: c.aaudio || null }; });
+  };
   const shown = answer ? { name: winner?.p?.nickname, text: answer } : s.last;
 
   return <div className="space-y-3">
@@ -383,16 +393,24 @@ function Game({ user, id, room, members, isHost }) {
         </select>
         <button className={ghost} disabled={!!q} onClick={() => setEditing('new')}>Новая доска</button>
         {active && <button className={ghost} disabled={!!q} onClick={() => setEditing('edit')}>Редактировать</button>}
-        {[0,1,2].map(i => <button key={i} className={i === r ? btn : ghost} disabled={!!q} onClick={() => patch(n => { n.round = i; n.last = null; })}>Раунд {i + 1}</button>)}
+        {[0,1,2].map(i => <button key={i} className={i === r ? btn : ghost} disabled={!!q} onClick={() => patch(n => { n.round = i; n.last = null; n.reveal = null; n.cell = null; })}>Раунд {i + 1}</button>)}
       </div>
     </div>}
     <Err text={error || evError} />
+    {isHost && s.cell && active && <div className="flex flex-wrap gap-2">
+      {s.reveal ? <button className={ghost} onClick={() => patch(n => n.reveal = null)}>Скрыть ответ</button>
+        : <button className={btn} onClick={reveal}>{q ? 'Закрыть вопрос и показать ответ всем' : 'Показать ответ всем'}</button>}
+    </div>}
+    {s.reveal && closed !== s.reveal.id && !isHost && <Modal onClose={() => setClosed(s.reveal.id)}>
+      <h2>Правильный ответ</h2><p className="text-2xl text-center whitespace-pre-wrap">{s.reveal.text}</p><Media c={s.reveal} auto />
+    </Modal>}
     {shown && <div className={panel + ' mr-auto max-w-sm break-words'}><b>{shown.name}</b>: {shown.text} {shown.ok === true ? '✅' : shown.ok === false ? '❌' : ''}</div>}
     {q && <div className={panel}>
       <b>{q.theme}, {q.price}</b><p className="whitespace-pre-wrap">{q.text}</p>
       {isHost ? <>
         <Media c={q} />
         <p className="text-[#5fe0b0]">Ответ: {active?.data.rounds[q.r].cells[q.i][q.j].a || '—'}</p>
+        <Media c={answerMedia(active?.data.rounds[q.r].cells[q.i][q.j] || {})} />
         <p>{winner ? `Отвечает ${winner.p?.nickname}` : 'Ждём нажатия…'}</p>
         <div className="flex flex-wrap gap-2">
           <button className={btn} disabled={!first} onClick={() => judge(true)}>Игрок ответил правильно</button>
@@ -419,11 +437,11 @@ function Game({ user, id, room, members, isHost }) {
     {pick && full && <Modal onClose={() => setPick(null)}>
       <h2>{round.themes[pick.i]}, {round.prices[pick.j]}</h2>
       <p className="whitespace-pre-wrap">{full.q || 'Текст вопроса не заполнен'}</p>
-      {pick.show && <><p className="text-[#5fe0b0]">Ответ: {full.a || 'не заполнен'}</p><Media c={full} /></>}
+      {pick.show && <><Media c={full} /><p className="text-[#5fe0b0]">Ответ: {full.a || 'не заполнен'}</p><Media c={answerMedia(full)} /></>}
       <div className="flex flex-wrap gap-2">
         <button className={ghost} onClick={() => setPick({ ...pick, show: true })}>Просмотреть ответ</button>
         <button className={btn} onClick={() => { patch(n => {
-          n.used = { ...n.used, [usedKey(pick.i, pick.j)]: true }; n.last = null;
+          n.used = { ...n.used, [usedKey(pick.i, pick.j)]: true }; n.last = null; n.reveal = null; n.cell = { r, i: pick.i, j: pick.j };
           n.q = { id: crypto.randomUUID(), attempt: 0, banned: [], r, i: pick.i, j: pick.j, theme: round.themes[pick.i], price: round.prices[pick.j], text: full.q || '', img: full.img || null, audio: full.audio || null };
         }); setPick(null); }}>Выбрать вопрос</button>
       </div>
