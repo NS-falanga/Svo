@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Новогодняя «Своя игра»</title>
+<link href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;600&family=Unbounded:wght@600&display=swap" rel="stylesheet">
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.26.4/babel.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.47.10/dist/umd/supabase.js"></script>
+<script src="config.js"></script>
+<style>
+  body { font-family:'Golos Text',system-ui,sans-serif; background:#0b1740; color:#eef3ff; min-height:100vh }
+  h1,h2 { font-family:'Unbounded',system-ui,sans-serif }
+  .garland { display:flex; justify-content:space-between; border-top:2px solid #38508f; padding:0 8px }
+  .garland i { width:10px; height:15px; border-radius:50%; background:#ffcc4d; box-shadow:0 0 12px currentColor; color:#ffcc4d }
+  .garland i:nth-child(3n) { background:#ff5d6c; color:#ff5d6c }
+  .garland i:nth-child(3n+1) { background:#5fe0b0; color:#5fe0b0 }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useCallback } = React;
+const db = window.supabase.createClient(window.SUPABASE_URL, window.SUPABASE_ANON_KEY);
+const NICK_RE = /^[A-Za-zА-Яа-яЁё0-9_.-]{3,20}$/;
+const NICK_HINT = 'Ник: 3–20 символов, буквы, цифры, точка, дефис, _';
+const TAKEN = 'Этот ник уже занят';
+const escapeLike = s => s.replace(/[\\%_]/g, '\\$&');
+const must = ({ data, error }) => { if (error) throw error; return data; };
+const appUrl = () => location.origin + location.pathname;
+
+const input = 'w-full rounded-lg bg-[#0b1740] border border-[#38508f] px-3 py-3 focus:outline-none focus:border-[#ffcc4d]';
+const btn = 'rounded-lg bg-[#ffcc4d] text-[#0b1740] font-semibold px-4 py-3 disabled:opacity-50';
+const ghost = 'rounded-lg border border-[#38508f] px-3 py-2';
+const panel = 'rounded-2xl bg-[#14245c] p-4 space-y-3';
+
+function useAction() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const run = async fn => {
+    setBusy(true); setError('');
+    try { await fn(); } catch (e) { setError(e.message || 'Что-то пошло не так'); }
+    setBusy(false);
+  };
+  return { busy, error, run, setError };
+}
+const Err = ({ text }) => text ? <p role="alert" className="text-[#ff9aa4]">{text}</p> : null;
+
+// Загружает данные и повторяет загрузку при изменениях в таблицах
+function useLive(subs, load, key) {
+  const [error, setError] = useState('');
+  const reload = useCallback(() => load().then(() => setError('')).catch(e => setError(e.message)), [key]);
+  useEffect(() => {
+    reload();
+    const ch = db.channel(key + Math.random());
+    subs.forEach(([table, filter]) =>
+      ch.on('postgres_changes', { event: '*', schema: 'public', table, filter }, reload));
+    ch.subscribe(status => status === 'SUBSCRIBED' && reload());
+    return () => { db.removeChannel(ch); };
+  }, [key]);
+  return [error, reload];
+}
+
+function Avatar({ p, size = 40 }) {
+  const style = { width: size, height: size };
+  return p?.avatar_url
+    ? <img src={p.avatar_url} alt="" style={style} className="rounded-full object-cover shrink-0" />
+    : <span style={style} className="rounded-full bg-[#38508f] grid place-items-center shrink-0 font-semibold">
+        {(p?.nickname || '?')[0].toUpperCase()}
+      </span>;
+}
+
+function Auth() {
+  const [tab, setTab] = useState('login');
+  const [f, setF] = useState({ email: '', nick: '', login: '', password: '' });
+  const [info, setInfo] = useState('');
+  const { busy, error, run, setError } = useAction();
+  const field = (name, label, type = 'text', complete = 'off') => (
+    <input className={input} type={type} placeholder={label} aria-label={label} autoComplete={complete}
+      required value={f[name]} onChange={e => setF({ ...f, [name]: e.target.value })} />
+  );
+  const submit = e => {
+    e.preventDefault(); setInfo('');
+    run(async () => {
+      if (tab === 'signup') {
+        const nick = f.nick.trim();
+        if (!NICK_RE.test(nick)) throw new Error(NICK_HINT);
+        if (must(await db.rpc('get_email_by_nickname', { p_nickname: nick }))) throw new Error(TAKEN);
+        const data = must(await db.auth.signUp({
+          email: f.email.trim(), password: f.password,
+          options: { data: { nickname: nick }, emailRedirectTo: appUrl() + location.search }
+        }));
+        if (data.user?.identities?.length === 0) throw new Error('Этот email уже зарегистрирован');
+        if (!data.session) setInfo('Мы отправили письмо. Подтвердите email и войдите.');
+      } else {
+        let email = f.login.trim();
+        if (!email.includes('@')) email = must(await db.rpc('get_email_by_nickname', { p_nickname: email }));
+        if (!email) throw new Error('Неверный ник или пароль');
+        const { error } = await db.auth.signInWithPassword({ email, password: f.password });
+        if (error) throw new Error(error.message === 'Invalid login credentials' ? 'Неверный логин или пароль' : error.message);
+      }
+    });
+  };
+  return (
+    <form onSubmit={submit} className={panel + ' max-w-sm mx-auto mt-6'}>
+      <div className="grid grid-cols-2 gap-2">
+        {[['signup', 'Регистрация'], ['login', 'Вход']].map(([id, label]) =>
+          <button type="button" key={id} onClick={() => { setTab(id); setError(''); setInfo(''); }}
+            className={tab === id ? btn : ghost}>{label}</button>)}
+      </div>
+      {tab === 'signup'
+        ? <>{field('email', 'Email', 'email', 'email')}{field('nick', 'Ник', 'text', 'username')}</>
+        : field('login', 'Ник или email', 'text', 'username')}
+      {field('password', 'Пароль', 'password', tab === 'signup' ? 'new-password' : 'current-password')}
+      <Err text={error} />
+      {info && <p className="text-[#5fe0b0]">{info}</p>}
+      <button className={btn + ' w-full'} disabled={busy}>{tab === 'signup' ? 'Зарегистрироваться' : 'Войти'}</button>
+    </form>
+  );
+}
+
+function NickSetup({ user, initialError, onDone }) {
+  const [nick, setNick] = useState('');
+  const { busy, error, run } = useAction();
+  const save = e => {
+    e.preventDefault();
+    run(async () => {
+      if (!NICK_RE.test(nick.trim())) throw new Error(NICK_HINT);
+      const { error } = await db.from('profiles').insert({ id: user.id, nickname: nick.trim() });
+      if (error) throw error.code === '23505' ? new Error(TAKEN) : error;
+      onDone();
+    });
+  };
+  return (
+    <form onSubmit={save} className={panel + ' max-w-sm mx-auto mt-6'}>
+      <h2>Выберите ник</h2>
+      <input className={input} value={nick} onChange={e => setNick(e.target.value)} aria-label="Ник" placeholder="Ник" />
+      <Err text={error || initialError} />
+      <button className={btn} disabled={busy}>Сохранить</button>
+      <button type="button" className={ghost + ' ml-2'} onClick={() => db.auth.signOut()}>Выйти</button>
+    </form>
+  );
+}
+
+function Header({ user, profile, onChange, goHome }) {
+  const [open, setOpen] = useState(false);
+  const { busy, error, run } = useAction();
+  const upload = e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    run(async () => {
+      const ext = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }[file.type];
+      if (!ext) throw new Error('Подойдут только JPEG, PNG или WebP');
+      if (file.size > 3 * 1024 * 1024) throw new Error('Файл больше 3 МБ');
+      const head = await file.slice(0, 4096).text();
+      if ((ext === 'webp' && head.includes('ANIM')) || (ext === 'png' && head.includes('acTL')))
+        throw new Error('Анимированные картинки не подходят');
+      const path = `${user.id}/avatar.${ext}`;
+      const bucket = db.storage.from('avatars');
+      must(await bucket.upload(path, file, { upsert: true, contentType: file.type }));
+      const url = bucket.getPublicUrl(path).data.publicUrl + '?v=' + Date.now();
+      must(await db.from('profiles').update({ avatar_url: url }).eq('id', user.id).select().single());
+      onChange();
+    });
+  };
+  return (
+    <header className="flex justify-between items-start gap-3 py-4">
+      <button onClick={goHome} className="text-left"><h1 className="text-xl sm:text-2xl">Своя игра</h1></button>
+      <div className="relative">
+        <button onClick={() => setOpen(!open)} aria-expanded={open} className="flex items-center gap-2">
+          <Avatar p={profile} /><span className="max-w-[9rem] truncate">{profile.nickname}</span>
+        </button>
+        {open && <div className={panel + ' absolute right-0 mt-2 w-64 z-10 border border-[#38508f]'}>
+          <label className="block">Сменить аватарку
+            <input type="file" accept="image/jpeg,image/png,image/webp" disabled={busy} onChange={upload} className="block w-full mt-2 text-sm" />
+          </label>
+          {busy && <p>Загружаем…</p>}
+          <Err text={error} />
+          <button className={ghost + ' w-full'} onClick={() => db.auth.signOut()}>Выйти</button>
+        </div>}
+      </div>
+    </header>
+  );
+}
+
+function Lobby({ user, openRoom }) {
+  const [items, setItems] = useState(null);
+  const [code, setCode] = useState('');
+  const { busy, error, run } = useAction();
+  const [loadError, reload] = useLive([['room_members', `user_id=eq.${user.id}`], ['rooms']], async () => {
+    const mine = must(await db.from('room_members').select('room_id,role,status').eq('user_id', user.id).order('joined_at', { ascending: false }));
+    const rooms = mine.length ? must(await db.from('rooms').select('id,host_id').in('id', mine.map(m => m.room_id))) : [];
+    const hosts = rooms.length ? must(await db.from('profiles').select('id,nickname,avatar_url').in('id', rooms.map(r => r.host_id))) : [];
+    setItems(mine.map(m => ({ ...m, host: hosts.find(h => h.id === rooms.find(r => r.id === m.room_id)?.host_id) })));
+  }, 'lobby' + user.id);
+
+  const create = () => run(async () => {
+    const room = must(await db.from('rooms').insert({ host_id: user.id, status: 'lobby' }).select().single());
+    const { error } = await db.from('room_members').insert({ room_id: room.id, user_id: user.id, role: 'host', status: 'accepted' });
+    if (error) { await db.from('rooms').delete().eq('id', room.id); throw error; }
+    openRoom(room.id);
+  });
+  const accept = id => run(async () => {
+    must(await db.from('room_members').update({ status: 'accepted' }).eq('room_id', id).eq('user_id', user.id).select().single());
+    openRoom(id);
+  });
+  const row = (m, action) => (
+    <li key={m.room_id} className="flex items-center gap-3">
+      <Avatar p={m.host} />
+      <span className="flex-1 min-w-0 truncate">{m.role === 'host' ? 'Вы ведущий' : 'Ведущий: ' + (m.host?.nickname || '…')}</span>
+      {action}
+    </li>
+  );
+  const invites = items?.filter(m => m.status === 'invited') || [];
+  const active = items?.filter(m => m.status === 'accepted') || [];
+  return (
+    <main className="space-y-4">
+      <button className={btn + ' w-full text-lg'} disabled={busy} onClick={create}>Создать игру</button>
+      <Err text={error || loadError} />
+      <section className={panel}>
+        <h2>Приглашения</h2>
+        {!items ? <p>Загрузка…</p> : !invites.length && <p className="opacity-70">Пока нет. Назовите свой ник ведущему.</p>}
+        <ul className="space-y-3">{invites.map(m => row(m, <button className={btn} disabled={busy} onClick={() => accept(m.room_id)}>Принять</button>))}</ul>
+      </section>
+      {active.length > 0 && <section className={panel}>
+        <h2>Мои комнаты</h2>
+        <ul className="space-y-3">{active.map(m => row(m, <button className={ghost} onClick={() => openRoom(m.room_id)}>Открыть</button>))}</ul>
+      </section>}
+      <form className="flex gap-2" onSubmit={e => { e.preventDefault(); code.trim() && openRoom(code.trim()); }}>
+        <input className={input} value={code} onChange={e => setCode(e.target.value)} placeholder="Код комнаты" aria-label="Код комнаты" />
+        <button className={ghost}>Открыть</button>
+      </form>
+    </main>
+  );
+}
+
+function Room({ user, id, goHome }) {
+  const [data, setData] = useState(null);
+  const [nick, setNick] = useState('');
+  const [note, setNote] = useState('');
+  const { busy, error, run } = useAction();
+  const [loadError, reload] = useLive([['room_members', `room_id=eq.${id}`], ['rooms', `id=eq.${id}`]], async () => {
+    const room = must(await db.from('rooms').select('*').eq('id', id).maybeSingle());
+    const members = must(await db.from('room_members').select('*').eq('room_id', id).order('joined_at'));
+    const people = members.length ? must(await db.from('profiles').select('id,nickname,avatar_url').in('id', members.map(m => m.user_id))) : [];
+    setData({ room, members: members.map(m => ({ ...m, p: people.find(p => p.id === m.user_id) })) });
+  }, 'room' + id);
+
+  const back = <button className={ghost} onClick={goHome}>Назад в лобби</button>;
+  if (!data) return <main className="space-y-3">{loadError ? <Err text={loadError} /> : <p>Загрузка…</p>}{back}</main>;
+  const me = data.members.find(m => m.user_id === user.id);
+  if (!data.room || !me) return <main className={panel}><p>Комната недоступна. Попросите ведущего пригласить вас по нику.</p>{back}</main>;
+  const isHost = data.room.host_id === user.id;
+  const link = `${appUrl()}?room=${id}`;
+
+  const invite = e => {
+    e.preventDefault(); setNote('');
+    run(async () => {
+      const found = must(await db.from('profiles').select('id,nickname').ilike('nickname', escapeLike(nick.trim())).maybeSingle());
+      if (!found) throw new Error('Игрок с таким ником не найден');
+      if (data.members.some(m => m.user_id === found.id)) throw new Error('Этот игрок уже в комнате');
+      const { error } = await db.from('room_members').insert({ room_id: id, user_id: found.id, role: 'player', status: 'invited' });
+      if (error) throw error.code === '23505' ? new Error('Этот игрок уже приглашён') : error;
+      setNick(''); setNote(`Приглашение для ${found.nickname} отправлено`); reload();
+    });
+  };
+  const accept = () => run(async () => {
+    must(await db.from('room_members').update({ status: 'accepted' }).eq('room_id', id).eq('user_id', user.id).select().single());
+    reload();
+  });
+  const copy = () => navigator.clipboard.writeText(link).then(() => setNote('Ссылка скопирована'), () => setNote('Скопируйте ссылку вручную'));
+
+  return (
+    <main className="space-y-4">
+      {back}
+      <section className={panel + ' text-center'}>
+        <h2 className="text-lg">Игра скоро начнётся</h2>
+        {me.status === 'invited' && <button className={btn} disabled={busy} onClick={accept}>Принять приглашение</button>}
+        <p className="text-sm break-all">Код комнаты: <b className="select-all">{id}</b></p>
+        <p className="text-sm break-all opacity-70 select-all">{link}</p>
+        <button className={ghost} onClick={copy}>Копировать ссылку</button>
+      </section>
+      {isHost && <form onSubmit={invite} className="flex gap-2">
+        <input className={input} value={nick} onChange={e => setNick(e.target.value)} placeholder="Ник игрока" aria-label="Ник игрока" required />
+        <button className={btn} disabled={busy}>Пригласить</button>
+      </form>}
+      <Err text={error || loadError} />
+      {note && <p className="text-[#5fe0b0]">{note}</p>}
+      <section className={panel}>
+        <h2>Участники</h2>
+        <ul className="space-y-3">{data.members.map(m =>
+          <li key={m.user_id} className="flex items-center gap-3">
+            <Avatar p={m.p} />
+            <span className="flex-1 min-w-0 truncate">{m.p?.nickname || 'Игрок'}</span>
+            <span className="text-sm text-right">{m.role === 'host' ? 'Ведущий' : m.status === 'accepted' ? '✅ В игре' : '⏳ Приглашён'}</span>
+          </li>)}
+        </ul>
+      </section>
+    </main>
+  );
+}
+
+function App() {
+  const [session, setSession] = useState(undefined);
+  const [profile, setProfile] = useState(undefined);
+  const [error, setError] = useState('');
+  const [roomId, setRoomId] = useState(new URLSearchParams(location.search).get('room'));
+  const user = session?.user;
+
+  useEffect(() => {
+    db.auth.getSession().then(({ data }) => setSession(data.session));
+    const { data } = db.auth.onAuthStateChange((_, s) => setSession(s));
+    return () => data.subscription.unsubscribe();
+  }, []);
+
+  const loadProfile = async () => {
+    try {
+      setError('');
+      const get = async () => must(await db.from('profiles').select('*').eq('id', user.id).maybeSingle());
+      let p = await get();
+      const nickname = user.user_metadata?.nickname;
+      if (!p && nickname) {
+        const res = await db.from('profiles').insert({ id: user.id, nickname });
+        p = await get();
+        if (!p && res.error) {
+          if (res.error.code !== '23505') throw res.error;
+          setError(TAKEN);
+        }
+      }
+      setProfile(p);
+    } catch (e) { setError(e.message); }
+  };
+  useEffect(() => { setProfile(undefined); if (user) loadProfile(); }, [user?.id]);
+
+  const openRoom = id => {
+    history.replaceState(null, '', id ? `?room=${encodeURIComponent(id)}` : location.pathname);
+    setRoomId(id);
+  };
+
+  let body;
+  if (session === undefined) body = <p>Загрузка…</p>;
+  else if (!user) body = <Auth />;
+  else if (profile === undefined) body = <div className="space-y-3"><p>{error || 'Загрузка профиля…'}</p>
+    {error && <button className={btn} onClick={loadProfile}>Повторить</button>}</div>;
+  else if (!profile) body = <NickSetup user={user} initialError={error} onDone={loadProfile} />;
+  else body = roomId
+    ? <Room key={roomId} user={user} id={roomId} goHome={() => openRoom(null)} />
+    : <Lobby user={user} openRoom={openRoom} />;
+
+  return (
+    <div className="max-w-xl mx-auto px-4 pb-10">
+      <div className="garland" aria-hidden="true">{Array.from({ length: 13 }, (_, i) => <i key={i} />)}</div>
+      {user && profile
+        ? <Header user={user} profile={profile} onChange={loadProfile} goHome={() => openRoom(null)} />
+        : <h1 className="text-2xl text-center py-6">Новогодняя «Своя игра»</h1>}
+      {body}
+    </div>
+  );
+}
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
